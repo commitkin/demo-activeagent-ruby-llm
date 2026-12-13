@@ -1,0 +1,257 @@
+# frozen_string_literal: true
+
+module ActiveAgent
+  module Evals
+    # A second model that scores answers, refines recommendations, and picks a
+    # winner. The gem owns the prompts and the parsing; the caller supplies the
+    # one thing that differs per stack — how to get a completion:
+    #
+    #   judge = ActiveAgent::Evals::Judge.new(label: "claude-opus-5") do |instructions:, prompt:|
+    #     RubyLLM.chat(model: "claude-opus-5").with_instructions(instructions).ask(prompt).content
+    #   end
+    #
+    # A judge serves three different calls, and a block that accepts `kind:` is
+    # told which one it is serving — `:score`, `:recommend` or `:verdict` — so a
+    # host can trace them apart, budget them apart, or score with a cheaper model
+    # than it writes the verdict with:
+    #
+    #   Judge.new(label: "claude-opus-5") do |instructions:, prompt:, kind:|
+    #     model = kind == :score ? "claude-haiku-4-5" : "claude-opus-5"
+    #     RubyLLM.chat(model: model).with_instructions(instructions).ask(prompt).content
+    #   end
+    #
+    # The keyword is passed only to a block that names it (or collects `**`), so
+    # a two-keyword block written before this is unaffected. Without it the only
+    # signal is the `instructions` string, which means matching on the gem's own
+    # prose — and a reworded constant then mislabels silently instead of failing.
+    #
+    # Every method returns nil when the judge fails or answers unusably, so an
+    # evaluation degrades to rule scoring rather than aborting.
+    class Judge
+      SCORE_INSTRUCTIONS = "You are an impartial evaluation judge. Respond ONLY with JSON: " \
+                           '{"score": <float between 0.0 and 1.0>}'
+      RECOMMEND_INSTRUCTIONS = "You diagnose why an AI agent failed a task and recommend the fix. Respond ONLY with JSON."
+      VERDICT_INSTRUCTIONS = "You are an impartial evaluation judge comparing model cohorts. Respond ONLY with JSON."
+
+      attr_reader :label
+
+      # @param label [String] how reports name the judge (usually its model)
+      # @yieldparam instructions [String] the system prompt
+      # @yieldparam prompt [String] the user prompt
+      # @yieldparam kind [Symbol] which call this is — `:score`, `:recommend` or
+      #   `:verdict`. Passed only to a block that accepts it.
+      # @yieldreturn [String] the completion text
+      # How much of a scenario's notes the judge reads. Where a suite's notes
+      # are its grading rubric, a "Must not…" clause tends to come last, and a
+      # judge that never saw it recommends against it.
+      NOTES_LIMIT = 1_500
+
+      def initialize(label:, &generate)
+        raise ArgumentError, "Judge.new needs a block that returns the model's completion" unless generate
+
+        @label = label
+        @generate = generate
+      end
+
+      # Scores `answer` against one llm_judge criterion, 0.0..1.0.
+      def score_criterion(criterion:, prompt:, answer:)
+        return nil if answer.blank?
+
+        guidance = criterion.dig("config", "prompt").presence || criterion["key"].to_s.humanize
+        parse_score(ask(SCORE_INSTRUCTIONS, <<~PROMPT, :score))
+          Criterion: #{guidance}
+
+          The user asked:
+          ---
+          #{prompt.to_s.truncate(1_500)}
+          ---
+
+          The agent answered:
+          ---
+          #{answer.to_s.truncate(4_000)}
+          ---
+
+          Score the answer against the criterion from 0.0 (fails completely) to 1.0 (fully satisfies).
+          Respond only with JSON: {"score": <float>}
+        PROMPT
+      end
+
+      # Scores how well `answer` accomplishes the scenario's task, 0.0..1.0 —
+      # the single-criterion judgement for a scenario with no criteria of its own.
+      def score_task(scenario:, answer:)
+        return nil if answer.blank?
+
+        parse_score(ask(SCORE_INSTRUCTIONS, <<~PROMPT, :score))
+          A user asked an assistant:
+          ---
+          #{scenario.prompt}
+          ---
+          #{"Context for the evaluator: #{scenario.notes.truncate(NOTES_LIMIT)}\n" if scenario.notes.present?}
+          The assistant answered:
+          ---
+          #{answer.to_s.truncate(4_000)}
+          ---
+
+          Score from 0.0 (the task was not done — a refusal, a guess, or an unrelated answer) to 1.0 (the task
+          was done with specific, tool-backed data and a clear next step for the user).
+          Respond only with JSON: {"score": <float>}
+        PROMPT
+      end
+
+      # Asks what to change so the scenario passes. Returns a hash with any of
+      # `recommendation`, `suggested_tool` (`{ "name", "description" }`) and
+      # `instruction_change`, or nil.
+      def recommend(scenario:, replay:, diagnosis:, available_tools: {}, instructions: nil)
+        roster = available_tools.to_h.map { |name, description| "- #{name}: #{description.to_s.truncate(160)}" }.join("\n")
+        calls = replay.tool_calls.map do |call|
+          "- #{call['name']}#{' (errored)' if call['error']}: #{call['arguments'].to_json.truncate(200)}"
+        end.join("\n")
+
+        parsed = parse_object(ask(RECOMMEND_INSTRUCTIONS, <<~PROMPT, :recommend))
+          An AI agent failed one evaluation scenario. Recommend the fix.
+
+          Agent instructions:
+          ---
+          #{instructions.to_s.truncate(2_000).presence || '(no instructions configured)'}
+          ---
+
+          Tools available to the agent:
+          #{roster.presence || '(none)'}
+
+          Scenario (the user's message):
+          #{scenario.prompt}
+          #{"Expected tools: #{scenario.expected_tools.join(', ')}" if scenario.expected_tools.any?}
+          #{"Notes: #{scenario.notes.truncate(NOTES_LIMIT)}" if scenario.notes.present?}
+
+          Tools the agent called:
+          #{calls.presence || '(none)'}
+
+          The agent's answer:
+          ---
+          #{replay.answer.to_s.truncate(2_500).presence || '(empty)'}
+          ---
+
+          Detected fault: #{diagnosis.fault} — #{diagnosis.summary}
+
+          Say what to change so this scenario passes. If the agent lacks a tool for the task, describe the
+          tool to add. If the tools suffice, say what to change in the instructions.
+          Respond ONLY with JSON:
+          {"recommendation": "<two sentences at most>",
+           "suggested_tool": {"name": "snake_case_name", "description": "what it returns"} or null,
+           "instruction_change": "<the sentence to add or change>" or null}
+        PROMPT
+
+        parsed = parsed&.slice("recommendation", "suggested_tool", "instruction_change")&.compact
+        return nil if parsed.blank?
+
+        %w[recommendation instruction_change].each do |key|
+          parsed.delete(key) unless parsed[key].is_a?(String) && parsed[key].present?
+        end
+        parsed["suggested_tool"] = suggested_tool(parsed["suggested_tool"]) if parsed.key?("suggested_tool")
+        parsed.compact.presence
+      end
+
+      # Picks the model that best accomplishes the agent's goals from the
+      # per-model summaries (Report#summary_by_model). Returns
+      # `{ "winner", "rationale" }` or nil; a winner that is not one of the
+      # compared models is discarded.
+      def verdict(summaries, instructions: nil)
+        lines = summaries.map do |label, stats|
+          faults = (stats["faults"] || {}).map { |fault, count| "#{fault}×#{count}" }.join(", ")
+          # The agent's cost only: what the judge itself spent scoring a
+          # cohort says nothing about the model under comparison.
+          "#{label}: pass rate #{stats['pass_rate']}%, mean score #{stats['avg_score'] || 'n/a'}, " \
+            "avg latency #{stats['avg_duration_ms'] || 'n/a'}ms, cost $#{stats['cost'] || 'n/a'}" \
+            "#{", faults: #{faults}" if faults.present?}"
+        end
+
+        parsed = parse_object(ask(VERDICT_INSTRUCTIONS, <<~PROMPT, :verdict))
+          An AI agent ran the same scenarios under several models. Its goals:
+          ---
+          #{instructions.to_s.truncate(1_000).presence || '(no instructions configured)'}
+          ---
+
+          Results per model:
+          #{lines.join("\n")}
+
+          Which model best accomplishes the agent's goals, weighing task completion first and cost and
+          latency second? Respond ONLY with JSON: {"winner": "<model>", "rationale": "<at most two sentences>"}
+        PROMPT
+
+        return nil unless parsed && summaries.key?(parsed["winner"])
+
+        { "winner" => parsed["winner"], "rationale" => parsed["rationale"].to_s }
+      end
+
+      private
+
+      # The judge is asked for `{ "name", "description" }`; a bare string is
+      # taken as the name, and anything else is dropped rather than rendered
+      # as an empty tool.
+      def suggested_tool(tool)
+        case tool
+        when Hash
+          if tool["name"].is_a?(String) && tool["name"].present?
+            { "name" => tool["name"], "description" => tool["description"].is_a?(String) ? tool["description"] : "" }
+          end
+        when String
+          { "name" => tool, "description" => "" } if tool.present?
+        end
+      end
+
+      def ask(instructions, prompt, kind)
+        @generate.call(**ask_arguments(instructions, prompt, kind)).to_s
+      rescue StandardError => e
+        warn_failure(e)
+        nil
+      end
+
+      # The block signature is public API, and every judge written before `kind:`
+      # existed takes exactly `instructions:` and `prompt:` — passing a third
+      # keyword to one of those raises ArgumentError, which `ask` would swallow
+      # as a judge failure, degrading the run to rule scoring. So the kind goes
+      # only to a block that asked for it.
+      def ask_arguments(instructions, prompt, kind)
+        arguments = { instructions: instructions, prompt: prompt }
+        arguments[:kind] = kind if generate_accepts_kind?
+        arguments
+      end
+
+      # True for a block naming `kind:` or collecting `**`. Memoized because the
+      # answer cannot change for a given judge and `ask` runs per scored result.
+      def generate_accepts_kind?
+        return @generate_accepts_kind if defined?(@generate_accepts_kind)
+
+        @generate_accepts_kind = @generate.parameters.any? do |type, name|
+          type == :keyrest || (name == :kind && (type == :key || type == :keyreq))
+        end
+      end
+
+      def warn_failure(error)
+        message = "[ActiveAgent::Evals] judge #{label} failed: #{error.class}: #{error.message}"
+        if defined?(Rails) && Rails.respond_to?(:logger) && Rails.logger
+          Rails.logger.warn(message)
+        else
+          warn(message)
+        end
+      end
+
+      def parse_score(content)
+        value = parse_object(content)&.dig("score")
+        return nil unless value.is_a?(Numeric) && value.finite?
+
+        value.to_f.clamp(0.0, 1.0)
+      end
+
+      def parse_object(content)
+        json = content.to_s[/\{.*\}/m]
+        return nil unless json
+
+        parsed = JSON.parse(json)
+        parsed.is_a?(Hash) ? parsed : nil
+      rescue JSON::ParserError
+        nil
+      end
+    end
+  end
+end
